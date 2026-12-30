@@ -363,3 +363,100 @@ test('when both cleanup hooks reject, the pool propagates the first error', asyn
   assert.deepEqual(client.events, lifecycle('dev-004'))
   assert.deepEqual(pool.getList(), [])
 })
+
+test('sequential pool closes and a later socket close release an anonymous client once', async (t) => {
+  checkRejections(t)
+  const { pool, clients, connect } = fixture()
+  const socket = connect()
+  await socket.dispatch('data', packet)
+  const [client] = clients
+  await pool.close(client)
+  assert.deepEqual(client.events, lifecycle(''))
+  assert.deepEqual(pool.getList(), [])
+  assert.equal(await pool.close(client), undefined)
+  await socket.dispatch('close')
+  assert.deepEqual(client.events, lifecycle(''))
+  assert.deepEqual(pool.getList(), [])
+})
+
+test('concurrent pool closes wait for one offline hook without blocking another client', async (t) => {
+  checkRejections(t)
+  let resume
+  const gate = new Promise((resolve) => {
+    resume = resolve
+  })
+  class SlowOffline extends CustomClient {
+    async onOffline(id) {
+      await super.onOffline(id)
+      await gate
+    }
+  }
+  const { pool } = fixture(SlowOffline)
+  const client = await pool.connect(new TestSocket())
+  const other = await pool.connect(new TestSocket())
+  await client.setDevice({ deviceId: 'dev-005' })
+  let finished = 0
+  const markDone = () => {
+    finished++
+  }
+  const first = pool.close(client).then(markDone)
+  const second = pool.close(client).then(markDone)
+  const independent = pool.close(other)
+  try {
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(finished, 0)
+    assert.deepEqual(client.events, lifecycle('dev-005').slice(0, 3))
+    assert.equal(pool.getByClientId(client.clientId), client)
+    assert.deepEqual(other.events, ['connect', 'close'])
+    assert.equal(pool.getByClientId(other.clientId), undefined)
+  } finally {
+    resume()
+  }
+  await Promise.all([first, second, independent])
+  assert.equal(finished, 2)
+  assert.deepEqual(client.events, lifecycle('dev-005'))
+  assert.deepEqual(pool.getList(), [])
+})
+
+test('concurrent callers see the same close error and later closes do not retry hooks', async (t) => {
+  checkRejections(t)
+  const failure = new Error('close failed once')
+  class RejectClose extends CustomClient {
+    async onClose() {
+      await super.onClose()
+      throw failure
+    }
+  }
+  const { pool } = fixture(RejectClose)
+  const client = await pool.connect(new TestSocket())
+  await client.setDevice({ deviceId: 'dev-006' })
+  await Promise.all([
+    assert.rejects(pool.close(client), (error) => error === failure),
+    assert.rejects(pool.close(client), (error) => error === failure),
+  ])
+  assert.deepEqual(pool.getList(), [])
+  assert.equal(await pool.close(client), undefined)
+  assert.deepEqual(client.events, lifecycle('dev-006'))
+  assert.deepEqual(pool.getList(), [])
+})
+
+test('closing a stale instance cannot release the new owner of its ID', async (t) => {
+  checkRejections(t)
+  class ReuseIdPool extends CoaClientPool {
+    newClient(socket) {
+      return new CustomClient(socket, 'reused', 'Custom')
+    }
+  }
+  const pool = new ReuseIdPool()
+  const stale = await pool.connect(new TestSocket())
+  await pool.close(stale)
+  const current = await pool.connect(new TestSocket())
+  await current.setDevice({ deviceId: 'dev-007' })
+  await pool.close(stale)
+  assert.deepEqual(stale.events, ['connect', 'close'])
+  assert.equal(pool.getByClientId('reused'), current)
+  assert.deepEqual(current.events, lifecycle('dev-007').slice(0, 2))
+  await pool.close(current)
+  assert.deepEqual(current.events, lifecycle('dev-007'))
+  assert.deepEqual(pool.getList(), [])
+})

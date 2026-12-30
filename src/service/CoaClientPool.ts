@@ -7,6 +7,7 @@ export class CoaClientPool<T extends CoaClient> {
   protected className: string
   protected clients: { [id: string]: T } = {}
   protected increment = 10001
+  private readonly releasing = new WeakMap<T, Promise<void>>()
 
   constructor(className = 'CoaClient') {
     this.className = className
@@ -47,7 +48,18 @@ export class CoaClientPool<T extends CoaClient> {
     await this.release(client, client.clientId)
   }
 
-  private async release(client: T, clientId: string) {
+  private release(client: T, clientId: string) {
+    if (this.clients[clientId] !== client) return Promise.resolve()
+    const pending = this.releasing.get(client)
+    if (pending) return pending
+
+    // 先登记任务，再执行钩子，避免同一实例重复下线或提前关闭。
+    const task = Promise.resolve().then(() => this.finishRelease(client, clientId))
+    this.releasing.set(client, task)
+    return task
+  }
+
+  private async finishRelease(client: T, clientId: string) {
     const errors: unknown[] = []
     try {
       await client.setDevice({ deviceId: '' })
@@ -61,6 +73,7 @@ export class CoaClientPool<T extends CoaClient> {
     } catch (error) {
       errors.push(error)
     } finally {
+      this.releasing.delete(client)
       if (this.clients[clientId] === client) {
         // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
         delete this.clients[clientId]
