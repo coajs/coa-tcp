@@ -43,10 +43,16 @@ export class CoaApplication<T extends CoaClient> {
     }
 
     // 同一连接按收到的顺序处理，避免首包重入或在初始化完成前关闭。
+    let failed = false
     const onData = (raw: Buffer) => {
       pending = pending
-        .then(() => receive(raw))
+        .then(() => {
+          // 移除监听器不能取消已入队的数据，因此在执行时再检查一次。
+          if (!failed) return receive(raw)
+        })
         .catch((error) => {
+          failed = true
+          socket.off('data', onData)
           socket.destroy(error)
         })
       return pending
@@ -54,8 +60,13 @@ export class CoaApplication<T extends CoaClient> {
     socket.on('data', onData)
     socket.once('close', async () => {
       socket.off('data', onData)
-      await pending
-      if (client) await this.clientPool.close(client)
+      try {
+        await pending
+        if (client) await this.clientPool.close(client)
+      } catch (error) {
+        // socket 已关闭，EventEmitter 不会等待异步监听器的返回值。
+        echo.error('%s关闭失败: %s', client?.clientId, error)
+      }
     })
     socket.on('error', _.noop)
     // 如果超过30秒没有任何响应，则断开连接

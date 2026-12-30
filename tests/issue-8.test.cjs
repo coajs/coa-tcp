@@ -201,3 +201,165 @@ test('overlapping first packets and close share one initialization', async () =>
   assert.deepEqual(clients[0].events, lifecycle(''))
   assert.deepEqual(pool.getList(), [])
 })
+
+function checkRejections(t) {
+  const unhandled = []
+  const record = (reason) => unhandled.push(reason)
+  process.on('unhandledRejection', record)
+  t.after(async () => {
+    await new Promise((resolve) => setImmediate(resolve))
+    process.off('unhandledRejection', record)
+    assert.deepEqual(unhandled, [])
+  })
+}
+
+async function queueTwoPackets(socket) {
+  await Promise.all([
+    socket.dispatch('data', Buffer.from('first')),
+    socket.dispatch('data', Buffer.from('second')),
+  ])
+}
+
+test('onConnect failure rolls back only its client and stops queued initialization', async (t) => {
+  checkRejections(t)
+  const failure = new Error('onConnect failed')
+  class RejectConnect extends CustomClient {
+    async onConnect() {
+      await super.onConnect()
+      if (this.socket === broken) throw failure
+    }
+  }
+  const { pool, clients, connect } = fixture(RejectConnect)
+  const healthy = connect()
+  const broken = connect()
+  const destroy = t.mock.method(broken, 'destroy')
+  await healthy.dispatch('data', packet)
+  const before = pool.getList()
+  await queueTwoPackets(broken)
+  assert.equal(clients.length, 2)
+  assert.equal(destroy.mock.callCount(), 1)
+  assert.equal(destroy.mock.calls[0].arguments[0], failure)
+  assert.deepEqual(pool.getList(), before)
+  assert.equal(pool.getByClientId(clients[0].clientId), clients[0])
+  await broken.dispatch('close')
+  assert.deepEqual(clients[1].events, ['connect', 'close'])
+  await healthy.dispatch('close')
+  assert.deepEqual(clients[0].events, lifecycle(''))
+  assert.deepEqual(pool.getList(), [])
+})
+
+test('rollback unbinds a device and preserves the original connection error', async (t) => {
+  checkRejections(t)
+  const failure = new Error('initialization failed after binding')
+  class RejectAfterBinding extends CustomClient {
+    async onConnect() {
+      await super.onConnect()
+      await this.setDevice({ deviceId: 'dev-002' })
+      throw failure
+    }
+    async onClose() {
+      await super.onClose()
+      throw new Error('rollback hook failed')
+    }
+  }
+  const { pool, clients, connect } = fixture(RejectAfterBinding)
+  const socket = connect()
+  const destroy = t.mock.method(socket, 'destroy')
+  await socket.dispatch('data', packet)
+  assert.equal(destroy.mock.callCount(), 1)
+  assert.equal(destroy.mock.calls[0].arguments[0], failure)
+  assert.deepEqual(pool.getList(), [])
+  await socket.dispatch('close')
+  assert.deepEqual(clients[0].events, lifecycle('dev-002'))
+})
+
+test('a duplicate client ID cannot displace a live connection', async () => {
+  class FixedIdPool extends CoaClientPool {
+    newClient(socket) {
+      return new CustomClient(socket, 'same-id', 'Custom')
+    }
+  }
+  const pool = new FixedIdPool()
+  const original = await pool.connect(new TestSocket())
+  await assert.rejects(pool.connect(new TestSocket()), /same-id/)
+  assert.equal(pool.getByClientId('same-id'), original)
+  await pool.close(original)
+  assert.deepEqual(pool.getList(), [])
+})
+
+test('first onData failure discards queued and later packets until close', async (t) => {
+  checkRejections(t)
+  const failure = new Error('first packet failed')
+  class RejectData extends CustomClient {
+    async onData(raw) {
+      this.events.push(raw.toString())
+      throw failure
+    }
+  }
+  const { pool, clients, connect } = fixture(RejectData)
+  const socket = connect()
+  const destroy = t.mock.method(socket, 'destroy')
+  await queueTwoPackets(socket)
+  await socket.dispatch('data', Buffer.from('late'))
+  assert.equal(clients.length, 1)
+  assert.deepEqual(clients[0].events, ['connect', 'first'])
+  assert.equal(destroy.mock.callCount(), 1)
+  assert.equal(destroy.mock.calls[0].arguments[0], failure)
+  assert.equal(pool.getByClientId(clients[0].clientId), clients[0])
+  await socket.dispatch('close')
+  await socket.dispatch('close')
+  assert.deepEqual(clients[0].events, ['connect', 'first', 'close'])
+  assert.deepEqual(pool.getList(), [])
+})
+
+for (const hook of ['onOffline', 'onClose']) {
+  test(`${hook} rejection cleans up once and is handled at the socket boundary`, async (t) => {
+    checkRejections(t)
+    const failure = new Error(`${hook} failed`)
+    class RejectClose extends CustomClient {
+      async [hook](...args) {
+        await super[hook](...args)
+        throw failure
+      }
+    }
+    const { pool, clients, connect } = fixture(RejectClose)
+    const socket = connect()
+    await socket.dispatch('data', packet)
+    // Real EventEmitter.emit ignores promises returned by close listeners.
+    socket.emit('close')
+    socket.emit('close')
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(clients[0].events, lifecycle(''))
+    assert.deepEqual(pool.getList(), [])
+    assert.equal(socket.listenerCount('data'), 0)
+    assert.equal(socket.destroyed, undefined)
+
+    // A caller awaiting the pool directly must still see the original error.
+    const client = await pool.connect(new TestSocket())
+    await client.setDevice({ deviceId: 'dev-003' })
+    await assert.rejects(pool.close(client), (error) => error === failure)
+    assert.deepEqual(client.events, lifecycle('dev-003'))
+    assert.deepEqual(pool.getList(), [])
+  })
+}
+
+test('when both cleanup hooks reject, the pool propagates the first error', async (t) => {
+  checkRejections(t)
+  const failure = new Error('offline failed first')
+  class RejectBoth extends CustomClient {
+    async onOffline(id) {
+      await super.onOffline(id)
+      throw failure
+    }
+    async onClose() {
+      await super.onClose()
+      throw new Error('close failed second')
+    }
+  }
+  const { pool } = fixture(RejectBoth)
+  const client = await pool.connect(new TestSocket())
+  await client.setDevice({ deviceId: 'dev-004' })
+  await assert.rejects(pool.close(client), (error) => error === failure)
+  assert.deepEqual(client.events, lifecycle('dev-004'))
+  assert.deepEqual(pool.getList(), [])
+})
