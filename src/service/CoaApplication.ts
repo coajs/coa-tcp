@@ -24,14 +24,37 @@ export class CoaApplication<T extends CoaClient> {
 
   // 监听连接事件
   private connectionListener(socket: Socket) {
-    let client: T
+    let client: T | undefined
+    let pending = Promise.resolve()
+
     // 只有首次收到数据，才开始初始化一个客户端
-    socket.on('data', async (raw) => {
-      if (!client) client = await this.clientPool.connect(socket)
+    const receive = async (raw: Buffer) => {
+      if (client) return client.onData(raw)
+      client = await this.clientPool.connect(socket)
       await client.onData(raw)
-    })
-    // 关闭连接的时候销毁数据
-    socket.on('close', async () => {
+
+      // 先让 onConnect 和首包处理绑定设备。setDevice 会更新 live。
+      // 未管理设备的连接以空设备号上线，不把连接 ID 当作设备 ID。
+      if (!client.deviceId && !client.isOnline && client.live === 0) {
+        client.isOnline = true
+        client.live = _.now()
+        await client.onOnline('')
+      }
+    }
+
+    // 同一连接按收到的顺序处理，避免首包重入或在初始化完成前关闭。
+    const onData = (raw: Buffer) => {
+      pending = pending
+        .then(() => receive(raw))
+        .catch((error) => {
+          socket.destroy(error)
+        })
+      return pending
+    }
+    socket.on('data', onData)
+    socket.once('close', async () => {
+      socket.off('data', onData)
+      await pending
       if (client) await this.clientPool.close(client)
     })
     socket.on('error', _.noop)

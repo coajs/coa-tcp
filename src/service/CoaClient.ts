@@ -54,6 +54,12 @@ export class CoaClient {
     // 记录上次的设备ID
     const lastDeviceId = this.deviceId + ''
 
+    // 关闭连接或稍后绑定真实设备时，先结束无设备号的在线状态。
+    if (this.isOnline && !lastDeviceId) {
+      this.isOnline = false
+      await this.onOffline('')
+    }
+
     this.deviceId = deviceId
     this.isOnline = !!deviceId
     this.live = _.now()
